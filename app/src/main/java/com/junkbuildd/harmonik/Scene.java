@@ -1,0 +1,407 @@
+package com.junkbuildd.harmonik;
+
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RadialGradient;
+import android.graphics.Shader;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Harmonik sahnesi: altın açı spiraline dizili toplar, notalara göre zıplar.
+ * Duran toplar tam siyah (AMOLED pikselleri kapalı); yalnızca zıplayanlar ve ışıklarının
+ * aydınlattığı komşuları görünür. 3D sahne elle perspektif izdüşümüyle Canvas'a çizilir.
+ */
+public final class Scene {
+
+    // --- toplar
+    private static final int N = 300;
+    private static final float R = 1f, H = 0.95f;
+    private final float[] bx = new float[N], bz = new float[N], ang = new float[N];
+    private final float[] y = new float[N], amt = new float[N], hue = new float[N], br = new float[N];
+    private final float[] lr = new float[N], lg = new float[N], lb = new float[N];
+    private final float rad = 0.78f * R / (float) Math.sqrt(N);
+
+    // --- parça ve zamanlama
+    private List<Songs.Song> songs = new ArrayList<>();
+    private String songPref = "all";
+    private int songIdx = 0, pos = 0;
+    private float songT = -0.5f, gapLeft = 0f;
+    private final Map<Integer, int[]> bandOf = new HashMap<>();
+    private final Map<Integer, Integer> hitCount = new HashMap<>();
+
+    // --- etkiler
+    private static final class Arc { int[] balls; float t0, rd, amp, hue, br; boolean landed; }
+    private static final class Glow { float x, z, t = -99, s, hue; }
+    private static final class Ripple { float x, z, t = -99, s, hue, dur, maxR, sat; }
+    private final ArrayList<Arc> arcs = new ArrayList<>();
+    private final Glow[] glows = new Glow[96];
+    private final Ripple[] ripples = new Ripple[48];
+    private int gNext = 0, rNext = 0;
+    private static final int TN = 900;
+    private final float[] tx = new float[TN], ty = new float[TN], tz = new float[TN], tBorn = new float[TN];
+    private final int[] tCol = new int[TN];
+    private int tNext = 0;
+
+    private float clk = 0f, spin = 0f;
+
+    // --- kamera
+    private int W = 1080, Ht = 2400;
+    private float xOffset = 0.5f;
+    private float cx, cy, focal;
+    private final float[] cR = new float[3], cU = new float[3], cF = new float[3], cP = new float[3];
+
+    // --- çizim araçları
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint add = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path path = new Path();
+    private Integer[] order = new Integer[N];
+    private final float[] sx = new float[N], sy = new float[N], sz = new float[N];
+
+    public Scene() {
+        for (int i = 0; i < N; i++) {
+            double a = i * 2.399963229728653;
+            float u = (float) Math.sqrt((i + 0.5) / N), r = R * u;
+            bx[i] = (float) Math.cos(a) * r;
+            bz[i] = (float) Math.sin(a) * r;
+            ang[i] = (float) ((a % (Math.PI * 2)) / (Math.PI * 2));
+            hue[i] = (0.95f - 0.47f * u + 1f) % 1f;
+            br[i] = 1f;
+            order[i] = i;
+        }
+        for (int i = 0; i < glows.length; i++) glows[i] = new Glow();
+        for (int i = 0; i < ripples.length; i++) ripples[i] = new Ripple();
+        Arrays.fill(tBorn, -99f);
+        add.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+        line.setStyle(Paint.Style.STROKE);
+        line.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+    }
+
+    public void setSongs(List<Songs.Song> list, String pref) {
+        songs = list;
+        songPref = pref == null ? "all" : pref;
+        songIdx = 0;
+        if (!"all".equals(songPref)) {
+            for (int i = 0; i < songs.size(); i++) if (songs.get(i).id.equals(songPref)) songIdx = i;
+        }
+        startSong();
+    }
+
+    public void setSize(int w, int h) { W = w; Ht = h; }
+
+    public void setOffset(float x) { xOffset = x; }
+
+    // ---------------------------------------------------------------- zamanlama
+    private Songs.Song cur() { return songs.isEmpty() ? null : songs.get(songIdx % songs.size()); }
+
+    private void startSong() {
+        pos = 0; songT = -0.6f; gapLeft = 0f;
+        arcs.clear(); hitCount.clear();
+        assignBands();
+    }
+
+    /** Parçanın farklı notalarını halkalara dağıt: kalın notalar kenarda, tizler merkezde. */
+    private void assignBands() {
+        bandOf.clear();
+        Songs.Song s = cur();
+        if (s == null) return;
+        java.util.TreeSet<Integer> set = new java.util.TreeSet<>(java.util.Collections.reverseOrder());
+        for (Songs.Event e : s.events) for (int m : e.midi) set.add(m);
+        Integer[] ps = set.toArray(new Integer[0]);
+        int K = ps.length;
+        List<List<Integer>> lists = new ArrayList<>();
+        for (int k = 0; k < K; k++) lists.add(new ArrayList<>());
+        for (int i = 0; i < N; i++) lists.get(Math.min(K - 1, (int) ((float) i / N * K))).add(i);
+        for (int k = 0; k < K; k++) {
+            List<Integer> L = lists.get(k);
+            L.sort((a, b) -> Float.compare(ang[a], ang[b]));
+            int[] arr = new int[L.size()];
+            for (int q = 0; q < arr.length; q++) arr[q] = L.get(q);
+            bandOf.put(ps[k], arr);
+        }
+    }
+
+    private static float noteHue(int m) {
+        int pc = ((m % 12) + 12) % 12;
+        return ((pc * 7) % 12) / 12f;   // beşliler çemberi: akorlar uyumlu renk grupları olur
+    }
+
+    private void playEvent(Songs.Event e, boolean last) {
+        if (pos == 0) spawnRipple(0, 0, 0.58f, 0.9f, 2.6f, 1.35f, 0.35f);   // açılış dalgası
+        for (int k = 0; k < e.midi.length; k++) {
+            int m = e.midi[k];
+            int[] L = bandOf.get(m);
+            if (L == null || L.length == 0) continue;
+            int c = hitCount.containsKey(m) ? hitCount.get(m) : 0;
+            hitCount.put(m, c + 1);
+            Arc a = new Arc();
+            a.balls = last ? L : new int[]{L[c % L.length]};   // nota başına 1 top; halkada sırayla döner
+            float dur = e.dur[k], v = e.vel[k];
+            a.rd = last ? 2.8f : Math.min(2.2f, Math.max(0.38f, 0.32f + dur * 0.55f));
+            a.amp = (last ? 0.75f : 0.22f + v * 0.45f) * (0.75f + 0.45f * Math.min(1f, dur / 1.4f));
+            a.t0 = clk;
+            a.hue = noteHue(m);
+            a.br = 0.5f + 0.65f * v;
+            arcs.add(a);
+        }
+        while (arcs.size() > 160) arcs.remove(0);
+    }
+
+    // ---------------------------------------------------------------- etkiler
+    private void spawnGlow(float x, float z, float hue, float s) {
+        Glow g = glows[gNext]; gNext = (gNext + 1) % glows.length;
+        g.x = x; g.z = z; g.t = clk; g.s = s; g.hue = hue;
+    }
+
+    private void spawnRipple(float x, float z, float hue, float s, float dur, float maxR, float sat) {
+        Ripple r = ripples[rNext]; rNext = (rNext + 1) % ripples.length;
+        r.x = x; r.z = z; r.t = clk; r.hue = hue; r.s = s; r.dur = dur; r.maxR = maxR; r.sat = sat;
+    }
+
+    // ---------------------------------------------------------------- güncelleme
+    public void update(float dt) {
+        clk += dt;
+        spin += dt * 0.25f;
+        Songs.Song s = cur();
+        if (s != null && s.events.length > 0) {
+            if (pos >= s.events.length) {
+                gapLeft -= dt;
+                if (gapLeft <= 0) {
+                    if ("all".equals(songPref)) songIdx = (songIdx + 1) % songs.size();
+                    startSong();
+                }
+            } else {
+                songT += dt;
+                while (pos < s.events.length && s.events[pos].t <= songT) {
+                    playEvent(s.events[pos], pos == s.events.length - 1);
+                    pos++;
+                    if (pos >= s.events.length) gapLeft = 4f;
+                }
+            }
+        }
+
+        Arrays.fill(y, 0f);
+        for (int i = arcs.size() - 1; i >= 0; i--) {
+            Arc a = arcs.get(i);
+            float x = clk - a.t0;
+            if (x >= a.rd) {
+                if (!a.landed) {
+                    a.landed = true;
+                    for (int b : a.balls) {
+                        float sg = Math.min(1f, a.amp * H / 0.6f);
+                        spawnGlow(bx[b], bz[b], a.hue, sg * Math.min(1.2f, a.br));
+                        spawnRipple(bx[b], bz[b], a.hue, 0.55f * sg * a.br, 1.1f, 0.32f + 0.3f * sg, 0.9f);
+                    }
+                }
+                if (x > a.rd + 0.3f) arcs.remove(i);
+                continue;
+            }
+            float h = H * a.amp * (float) Math.sin(Math.PI * x / a.rd);
+            for (int b : a.balls) {
+                if (h >= y[b]) { y[b] = h; hue[b] = a.hue; br[b] = a.br; }
+            }
+        }
+
+        // ışık: düşen topun parlaması ve dalga halkası komşu topları aydınlatır
+        Arrays.fill(lr, 0f); Arrays.fill(lg, 0f); Arrays.fill(lb, 0f);
+        float[] rgb = new float[3];
+        for (Glow g : glows) {
+            float age = clk - g.t;
+            if (age < 0 || age > 1f) continue;
+            float f = g.s * (1 - age) * (1 - age), Rg = 0.12f + 0.32f * age;
+            hsl(g.hue, 0.9f, 0.55f, rgb);
+            for (int i = 0; i < N; i++) {
+                float dx = bx[i] - g.x, dz = bz[i] - g.z, q = dx * dx + dz * dz;
+                if (q > Rg * Rg) continue;
+                float w = f * sq(1 - (float) Math.sqrt(q) / Rg) * 0.85f;
+                lr[i] += rgb[0] * w; lg[i] += rgb[1] * w; lb[i] += rgb[2] * w;
+            }
+        }
+        for (Ripple r : ripples) {
+            float age = clk - r.t;
+            if (age < 0 || age > r.dur) continue;
+            float a = age / r.dur, Rr = r.maxR * (1 - (1 - a) * (1 - a)), f = r.s * (1 - a) * (1 - a);
+            hsl(r.hue, r.sat, 0.6f, rgb);
+            for (int i = 0; i < N; i++) {
+                float dx = bx[i] - r.x, dz = bz[i] - r.z, q = (float) Math.sqrt(dx * dx + dz * dz);
+                float k = 1 - Math.abs(q - Rr) / 0.06f;
+                if (k <= 0) continue;
+                float w = f * k * 0.6f;
+                lr[i] += rgb[0] * w; lg[i] += rgb[1] * w; lb[i] += rgb[2] * w;
+            }
+        }
+
+        for (int i = 0; i < N; i++) {
+            if (y[i] > 0.01f) amt[i] = 1f; else amt[i] = Math.max(0f, amt[i] - dt * 1.4f);
+            if (y[i] > 0.015f) {   // ışık izi
+                int q = tNext; tNext = (tNext + 1) % TN;
+                tx[q] = bx[i]; ty[q] = y[i] + 0.02f; tz[q] = bz[i]; tBorn[q] = clk;
+                hsl(hue[i], 0.9f, 0.5f, rgb);
+                float m = Math.min(1.25f, br[i]) * 0.55f;
+                tCol[q] = Color.rgb(c255(rgb[0] * m), c255(rgb[1] * m), c255(rgb[2] * m));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- kamera
+    private void setupCamera() {
+        float camD = 6.4f, camE = 0.5f, orbit = 0.6f;
+        cP[0] = (float) (Math.sin(orbit) * camD * Math.cos(camE));
+        cP[1] = (float) (camD * Math.sin(camE) + 0.3);
+        cP[2] = (float) (Math.cos(orbit) * camD * Math.cos(camE));
+        float lx = 0 - cP[0], ly = 0.45f - cP[1], lz = 0 - cP[2];
+        float ln = (float) Math.sqrt(lx * lx + ly * ly + lz * lz);
+        cF[0] = lx / ln; cF[1] = ly / ln; cF[2] = lz / ln;
+        // sağ = ileri × yukarı
+        cR[0] = cF[1] * 0 - cF[2] * 1; cR[1] = cF[2] * 0 - cF[0] * 0; cR[2] = cF[0] * 1 - cF[1] * 0;
+        float rn = (float) Math.sqrt(cR[0] * cR[0] + cR[1] * cR[1] + cR[2] * cR[2]);
+        cR[0] /= rn; cR[1] /= rn; cR[2] /= rn;
+        cU[0] = cR[1] * cF[2] - cR[2] * cF[1]; cU[1] = cR[2] * cF[0] - cR[0] * cF[2]; cU[2] = cR[0] * cF[1] - cR[1] * cF[0];
+        focal = W * 0.92f * camD / (2.5f * R);
+        cx = W * 0.5f + (0.5f - xOffset) * W * 0.12f;   // ana ekranda sayfa kaydırınca hafif paralaks
+        cy = Ht * 0.56f;
+    }
+
+    /** Dünya noktası (disk dönüşü uygulanmış) → ekran. out: x, y, derinlik. */
+    private boolean project(float x, float yy, float z, float[] out) {
+        float c = (float) Math.cos(spin), s = (float) Math.sin(spin);
+        float rx = x * c - z * s, rz = x * s + z * c;
+        float vx = rx - cP[0], vy = yy - cP[1], vz = rz - cP[2];
+        float px = vx * cR[0] + vy * cR[1] + vz * cR[2];
+        float py = vx * cU[0] + vy * cU[1] + vz * cU[2];
+        float pz = vx * cF[0] + vy * cF[1] + vz * cF[2];
+        if (pz < 0.1f) return false;
+        out[0] = cx + px / pz * focal;
+        out[1] = cy - py / pz * focal;
+        out[2] = pz;
+        return true;
+    }
+
+    // ---------------------------------------------------------------- çizim
+    public void draw(Canvas cv) {
+        cv.drawColor(Color.BLACK);
+        setupCamera();
+        float[] p = new float[3], rgb = new float[3];
+
+        // zemindeki parlamalar
+        for (Glow g : glows) {
+            float age = clk - g.t;
+            if (age < 0 || age > 1f) continue;
+            if (!project(g.x, 0.006f, g.z, p)) continue;
+            float f = 1 - age, r = rad * (3 + 5 * age) * (0.6f + 0.4f * Math.min(1f, g.s)) * focal / p[2] * 0.6f;
+            hsl(g.hue, 0.9f, 0.55f, rgb);
+            int col = Color.argb(c255(0.75f * Math.min(1f, g.s) * f * f), c255(rgb[0]), c255(rgb[1]), c255(rgb[2]));
+            cv.save();
+            cv.translate(p[0], p[1]);
+            cv.scale(1f, 0.45f);
+            add.setShader(new RadialGradient(0, 0, Math.max(1f, r), col, 0x00000000, Shader.TileMode.CLAMP));
+            cv.drawCircle(0, 0, r, add);
+            cv.restore();
+        }
+        add.setShader(null);
+
+        // dalga halkaları
+        for (Ripple r : ripples) {
+            float age = clk - r.t;
+            if (age < 0 || age > r.dur) continue;
+            float a = age / r.dur, Rr = r.maxR * (1 - (1 - a) * (1 - a));
+            hsl(r.hue, r.sat, 0.55f, rgb);
+            float f = 0.8f * r.s * (1 - a) * (1 - a);
+            line.setColor(Color.argb(c255(Math.min(1f, f)), c255(rgb[0]), c255(rgb[1]), c255(rgb[2])));
+            line.setStrokeWidth(Math.max(1.5f, W / 540f));
+            path.rewind();
+            boolean first = true;
+            for (int k = 0; k <= 48; k++) {
+                double t = k / 48.0 * Math.PI * 2;
+                if (!project(r.x + (float) Math.cos(t) * Rr, 0.004f, r.z + (float) Math.sin(t) * Rr, p)) { first = true; continue; }
+                if (first) { path.moveTo(p[0], p[1]); first = false; } else path.lineTo(p[0], p[1]);
+            }
+            cv.drawPath(path, line);
+        }
+
+        // yerde yansıma: havadaki ışıklı toplar soluk ve ters
+        for (int i = 0; i < N; i++) {
+            if (amt[i] < 0.02f || y[i] < 0.01f) continue;
+            if (!project(bx[i], -(y[i] + 0.02f), bz[i], p)) continue;
+            hsl(hue[i], 0.9f, 0.5f, rgb);
+            float m = amt[i] * Math.min(1.25f, br[i]) * 0.3f, rr = rad * focal / p[2];
+            add.setShader(new RadialGradient(p[0], p[1], rr * 3f,
+                    Color.argb(c255(m), c255(rgb[0]), c255(rgb[1]), c255(rgb[2])), 0x00000000, Shader.TileMode.CLAMP));
+            cv.drawCircle(p[0], p[1], rr * 3f, add);
+        }
+        add.setShader(null);
+
+        // toplar: uzaktan yakına sırala (siyah toplar arkadakileri örter)
+        for (int i = 0; i < N; i++) {
+            if (project(bx[i], y[i] + 0.02f, bz[i], p)) { sx[i] = p[0]; sy[i] = p[1]; sz[i] = p[2]; }
+            else sz[i] = -1;
+        }
+        Arrays.sort(order, (a, b) -> Float.compare(sz[b], sz[a]));
+
+        // ışık izleri
+        float stroke = Math.max(1f, rad * focal / 6.4f * 0.45f);
+        for (int q = 0; q < TN; q++) {
+            float a = (clk - tBorn[q]) / 0.45f;
+            if (a < 0 || a >= 1) continue;
+            if (!project(tx[q], ty[q], tz[q], p)) continue;
+            float f = (1 - a) * (1 - a);
+            int c = tCol[q];
+            add.setColor(Color.argb(c255(f), Color.red(c), Color.green(c), Color.blue(c)));
+            cv.drawCircle(p[0], p[1], stroke * (0.6f + 0.4f * f), add);
+        }
+
+        for (int o = 0; o < N; o++) {
+            int i = order[o];
+            if (sz[i] < 0) continue;
+            float rr = rad * focal / sz[i];
+            hsl(hue[i], 0.9f, 0.5f, rgb);
+            float m = Math.min(1.25f, br[i]);
+            float r = clamp(rgb[0] * amt[i] * m + lr[i]), g = clamp(rgb[1] * amt[i] * m + lg[i]), b = clamp(rgb[2] * amt[i] * m + lb[i]);
+            fill.setShader(null);
+            fill.setColor(Color.rgb(c255(r), c255(g), c255(b)));
+            cv.drawCircle(sx[i], sy[i], rr, fill);
+            float lum = Math.max(r, Math.max(g, b));
+            if (lum > 0.02f) {
+                // yumuşak ışık lekesi + küçük parlak çekirdek
+                add.setShader(new RadialGradient(sx[i], sy[i], rr * 5f,
+                        Color.argb(c255(Math.min(1f, lum) * 0.55f), c255(r), c255(g), c255(b)), 0x00000000, Shader.TileMode.CLAMP));
+                cv.drawCircle(sx[i], sy[i], rr * 5f, add);
+                add.setShader(null);
+                add.setColor(Color.argb(c255(lum * 0.45f), 255, 255, 255));
+                cv.drawCircle(sx[i] - rr * 0.3f, sy[i] - rr * 0.3f, rr * 0.35f, add);
+            }
+        }
+        add.setShader(null);
+    }
+
+    // ---------------------------------------------------------------- yardımcılar
+    private static float sq(float v) { return v * v; }
+    private static float clamp(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+    private static int c255(float v) { return (int) (clamp(v) * 255f + 0.5f); }
+
+    private static void hsl(float h, float s, float l, float[] out) {
+        h = ((h % 1f) + 1f) % 1f;
+        float q = l < 0.5f ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+        out[0] = hue2rgb(p, q, h + 1f / 3f);
+        out[1] = hue2rgb(p, q, h);
+        out[2] = hue2rgb(p, q, h - 1f / 3f);
+    }
+
+    private static float hue2rgb(float p, float q, float t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1f / 6f) return p + (q - p) * 6 * t;
+        if (t < 1f / 2f) return q;
+        if (t < 2f / 3f) return p + (q - p) * (2f / 3f - t) * 6;
+        return p;
+    }
+}
