@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
         col.addView(ha);
         choice(col, sp, "Renk", "color", new String[]{"Notaya göre", "Halkaya göre", "Altın"}, new String[]{"note", "ring", "gold"}, "note");
         choice(col, sp, "Müziğe duyarlılık", "sens", new String[]{"Düşük", "Orta", "Yüksek"}, new String[]{"low", "mid", "high"}, "mid");
+        choice(col, sp, "Ses nereden çıkıyor? (ritim gecikmesi)", "latency", new String[]{"Hoparlör", "Kablolu", "Bluetooth"}, new String[]{"speaker", "wired", "bt"}, "speaker");
         choice(col, sp, "Parlaklık", "bright", new String[]{"Kısık", "Orta", "Tam"}, new String[]{"low", "mid", "full"}, "full");
         choice(col, sp, "Dönüş", "spin", new String[]{"Durgun", "Yavaş", "Normal"}, new String[]{"off", "slow", "normal"}, "normal");
         choice(col, sp, "Diskin yeri", "pos", new String[]{"Üstte", "Ortada", "Altta"}, new String[]{"top", "mid", "bottom"}, "mid");
@@ -182,6 +183,8 @@ public class MainActivity extends Activity {
         c.spinSpeed = "off".equals(sp2) ? 0f : "slow".equals(sp2) ? 0.1f : 0.25f;
         String pos = sp.getString("pos", "mid");
         c.pos = "top".equals(pos) ? 0.42f : "bottom".equals(pos) ? 0.68f : 0.56f;
+        String lat = sp.getString("latency", "speaker");
+        c.latencyMs = "bt".equals(lat) ? 260 : "wired".equals(lat) ? 40 : 90;
         c.trail = sp.getBoolean("trail", true);
         c.ripple = sp.getBoolean("ripple", true);
         c.refl = sp.getBoolean("refl", true);

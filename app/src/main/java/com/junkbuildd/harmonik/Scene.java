@@ -61,6 +61,7 @@ public final class Scene {
         public float bright = 1f;         // parlaklık çarpanı
         public float spinSpeed = 0.25f;   // diskin dönüş hızı
         public float pos = 0.56f;         // diskin ekrandaki dikey yeri
+        public long latencyMs = 90;       // ses gecikmesi: hoparlör 90, kablolu kulaklık 40, Bluetooth 260
     }
     private Settings cfg = new Settings();
     private final float[] ringHue = new float[N];
@@ -78,7 +79,6 @@ public final class Scene {
     private final int[][] audioBand = new int[K][];
     private final float[] bandHue = new float[K], bandAvg = new float[K], bandLast = new float[K];
     private final int[] bandCount = new int[K];
-    private volatile float[] pendingBands = null;
     private float audioLevel = 0f;
 
     // --- kamera
@@ -153,30 +153,104 @@ public final class Scene {
     private static double bandCenter(int k) { return Math.sqrt(bandEdge(k) * bandEdge(k + 1)); }
     public static int bandCount() { return K; }
 
-    /** Visualizer iş parçacığından gelir: her bandın o anki enerjisi. */
-    public void onAudio(float[] energies) { pendingBands = energies; }
+    // --- ritim çözümlemesi: ani artışlar (spektral akı) uyarlanır eşikle yakalanır
+    private final float[] prevE = new float[K], fMean = new float[K], fVar = new float[K];
+    private float bassMean = 0f, bassVar = 0.01f, hiMean = 0f, hiVar = 0.01f, lastBeat = -9f, lastHi = -9f;
+    private int beatCount = 0;
+    private final java.util.ArrayDeque<float[]> q = new java.util.ArrayDeque<>();
+    private final java.util.ArrayDeque<Long> qt = new java.util.ArrayDeque<>();
 
+    /** Visualizer iş parçacığından gelir: her bandın o anki enerjisi. */
+    public void onAudio(float[] energies) {
+        synchronized (q) {
+            q.add(energies);
+            qt.add(android.os.SystemClock.uptimeMillis());
+            while (q.size() > 40) { q.poll(); qt.poll(); }
+        }
+    }
+
+    /** Visualizer sesi hoparlörden önce yakalar: kareleri ayardaki gecikme kadar bekletip işle. */
     private void processAudio() {
-        float[] e = pendingBands;
-        if (e == null) return;
-        pendingBands = null;
+        long now = android.os.SystemClock.uptimeMillis();
+        while (true) {
+            float[] e;
+            synchronized (q) {
+                Long t0 = qt.peek();
+                if (t0 == null || now - t0 < cfg.latencyMs) return;
+                qt.poll();
+                e = q.poll();
+            }
+            analyze(e);
+        }
+    }
+
+    private void analyze(float[] e) {
         float total = 0;
         for (float v : e) total += v;
-        audioLevel = audioLevel * 0.9f + total / K * 0.1f;
-        if (total < 1e-4f) return;   // sessizlik: toplar karanlıkta dinlenir
-        int fired = 0;
-        for (int k = 0; k < K && fired < 6; k++) {
-            float v = e[k], avg = bandAvg[k];
-            bandAvg[k] = avg * 0.9f + v * 0.1f;
-            float since = clk - bandLast[k];
-            boolean onset = v > avg * cfg.sens && v > audioLevel * 0.35f && since > 0.14f;
-            boolean sustain = v > avg * 0.95f && v > audioLevel * 0.8f && since > 0.55f;   // uzun süren seslerde de hareket olsun
-            if (!onset && !sustain) continue;
-            float strength = Math.min(1f, onset ? (v / Math.max(1e-6f, avg) - 1f) * 0.9f + 0.3f : 0.3f);
-            fireBand(k, strength);
-            bandLast[k] = clk;
-            fired++;
+        audioLevel = audioLevel * 0.92f + total / K * 0.08f;
+        if (total < 1e-4f) { Arrays.fill(prevE, 0f); return; }   // sessizlik: toplar karanlıkta dinlenir
+        float thr = cfg.sens * 1.3f;
+        float[] z = new float[K];
+        float bass = 0, high = 0;
+        for (int k = 0; k < K; k++) {
+            float flux = Math.max(0f, e[k] - prevE[k]);
+            prevE[k] = e[k];
+            float m = fMean[k], sd = (float) Math.sqrt(fVar[k]) + 1e-3f;
+            z[k] = (flux - m) / sd;
+            fMean[k] = m * 0.95f + flux * 0.05f;
+            fVar[k] = fVar[k] * 0.95f + (flux - m) * (flux - m) * 0.05f;
+            if (k < 5) bass += flux;
+            if (k >= 13) high += flux;
         }
+        // vuruş (davul, bas): dış halkadan eşit aralıklı toplar birlikte kalkar + merkezden nabız
+        float zb = (bass - bassMean) / ((float) Math.sqrt(bassVar) + 1e-3f);
+        bassMean = bassMean * 0.95f + bass * 0.05f;
+        bassVar = bassVar * 0.95f + (bass - bassMean) * (bass - bassMean) * 0.05f;
+        if (zb > thr && clk - lastBeat > 0.22f) { fireBeat(Math.min(1f, 0.35f + (zb - thr) / (thr * 2f))); lastBeat = clk; }
+        // ince vuruş (zil, trampet): merkezde küçük sıçrayışlar
+        float zh = (high - hiMean) / ((float) Math.sqrt(hiVar) + 1e-3f);
+        hiMean = hiMean * 0.95f + high * 0.05f;
+        hiVar = hiVar * 0.95f + (high - hiMean) * (high - hiMean) * 0.05f;
+        if (zh > thr + 0.3f && clk - lastHi > 0.16f) { fireHigh(Math.min(1f, 0.3f + (zh - thr) / (thr * 2f))); lastHi = clk; }
+        // melodi: en belirgin en çok 2 bant kendi halkasında bir top yakar
+        for (int n = 0; n < 2; n++) {
+            int best = -1; float bz = thr + 0.5f;
+            for (int k = 5; k < 13; k++) {
+                if (z[k] > bz && clk - bandLast[k] > 0.18f && e[k] > audioLevel * 0.3f) { bz = z[k]; best = k; }
+            }
+            if (best < 0) break;
+            fireBand(best, Math.min(1f, 0.3f + (bz - thr) / 4f));
+            bandLast[best] = clk;
+            z[best] = 0;
+        }
+    }
+
+    private void fireBeat(float s) {
+        // dış üç bandın topları: açıya göre sırala, 6 tanesini eşit aralıkla seç, her vuruşta biraz döndür
+        int total = audioBand[0].length + audioBand[1].length + audioBand[2].length;
+        int[] all = new int[total];
+        int p = 0;
+        for (int k = 0; k < 3; k++) for (int b : audioBand[k]) all[p++] = b;
+        Integer[] boxed = new Integer[total];
+        for (int i = 0; i < total; i++) boxed[i] = all[i];
+        Arrays.sort(boxed, (a, b) -> Float.compare(ang[a], ang[b]));
+        int cnt = 4 + Math.round(4 * s);
+        float off = (beatCount++ * 0.618034f) % 1f;
+        Arc a = new Arc();
+        a.balls = new int[cnt];
+        for (int i = 0; i < cnt; i++) a.balls[i] = boxed[(int) (((off + (float) i / cnt) % 1f) * total) % total];
+        a.rd = 0.42f + 0.25f * s;
+        a.amp = 0.3f + 0.45f * s;
+        a.t0 = clk;
+        a.hue = pickHue(bandHue[1] + (beatCount % 4) * 0.08f, a.balls[0]);
+        a.br = 0.6f + 0.6f * s;
+        arcs.add(a);
+        if (cfg.ripple) spawnRipple(0, 0, a.hue, 0.45f * s, 0.8f, 1.25f, 0.6f);
+        while (arcs.size() > 160) arcs.remove(0);
+    }
+
+    private void fireHigh(float s) {
+        for (int n = 0; n < 2; n++) fireBand(K - 1 - n * 2 - (beatCount % 2), s * 0.8f);
     }
 
     private void fireBand(int k, float strength) {
