@@ -8,6 +8,12 @@ Klasik parçaların notalarıyla zıplayan ışıklı toplar. Zemin tam siyah; A
 2. Dosyayı açıp kurun. Telefon "bilinmeyen kaynaklardan yükleme" izni isterse, yalnızca bu kurulum için izin verin.
 3. **Harmonik** uygulamasını açın, parçayı seçin ve **Duvar kağıdı olarak ayarla** düğmesine basın.
 
+## Müzik kaynağı ve ayarlar
+
+- **Telefonda çalan müzik:** toplar o an çalan sese (Spotify, YouTube, MP3…) göre zıplar. Bunun için Android "ses kaydetme" izni ister; ses yalnızca görüntü için kullanılır, kaydedilmez ve hiçbir yere gönderilmez.
+- **Klasik parçalar:** notası birebir, sessiz çalar.
+- **Ayarlar:** renk, müziğe duyarlılık, parlaklık, dönüş hızı, diskin yeri, ışık izi, dalga, yansıma ve akıcı hareket.
+
 Her `main` gönderiminde GitHub Actions APK'yı yeniden derler ve **son** sürümüne koyar.
 
 ## Nota verileri

@@ -1,6 +1,9 @@
 package com.junkbuildd.harmonik;
 
+import android.Manifest;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.media.audiofx.Visualizer;
 import android.graphics.Canvas;
 import android.os.Build;
 import android.os.Handler;
@@ -24,6 +27,9 @@ public class HarmonikWallpaper extends WallpaperService {
         private boolean visible = false;
         private long last = 0;
         private int fps = 30;
+        private boolean wantAudio = false;
+        private Visualizer viz;
+        private String lastSong = null;
         private final Runnable tick = this::frame;
 
         @Override
@@ -41,7 +47,62 @@ public class HarmonikWallpaper extends WallpaperService {
         private void applyPrefs(SharedPreferences sp) {
             fps = sp.getBoolean(MainActivity.KEY_SMOOTH, true) ? 60 : 30;
             final String song = sp.getString(MainActivity.KEY_SONG, "all");
-            handler.post(() -> scene.setSongs(Songs.load(HarmonikWallpaper.this), song));
+            wantAudio = MainActivity.SRC_PHONE.equals(sp.getString(MainActivity.KEY_SOURCE, MainActivity.SRC_PHONE)) && hasMic();
+            final boolean audio = wantAudio;
+            final Scene.Settings cfg = MainActivity.readSettings(sp);
+            final boolean newSong = !song.equals(lastSong);
+            lastSong = song;
+            // ayar değişince parça baştan başlamasın; yalnızca parça seçimi değişince yeniden yükle
+            handler.post(() -> { scene.setSettings(cfg); if (newSong) scene.setSongs(Songs.load(HarmonikWallpaper.this), song); scene.setAudioMode(audio); });
+            if (visible) { if (wantAudio) startViz(); else stopViz(); }
+        }
+
+        private boolean hasMic() {
+            return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        }
+
+        /** Telefonun ses çıkışını (tüm uygulamalar) dinler; yalnızca görüntü için, hiçbir yere kaydedilmez. */
+        private void startViz() {
+            if (viz != null) return;
+            try {
+                final Visualizer v = new Visualizer(0);
+                int[] range = Visualizer.getCaptureSizeRange();
+                v.setCaptureSize(Math.min(1024, range[1]));
+                final int n = v.getCaptureSize();
+                final float rate = v.getSamplingRate() / 1000f;   // mHz → Hz
+                final int kb = Scene.bandCount();
+                final int[] lo = new int[kb], hi = new int[kb];
+                for (int k = 0; k < kb; k++) {
+                    lo[k] = Math.max(1, (int) Math.floor(Scene.bandEdge(k) * n / rate));
+                    hi[k] = Math.max(lo[k] + 1, Math.min(n / 2, (int) Math.ceil(Scene.bandEdge(k + 1) * n / rate)));
+                }
+                v.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
+                    @Override public void onWaveFormDataCapture(Visualizer vis, byte[] w, int sr) { }
+                    @Override public void onFftDataCapture(Visualizer vis, byte[] fft, int sr) {
+                        float[] e = new float[kb];
+                        for (int k = 0; k < kb; k++) {
+                            float sum = 0; int c = 0;
+                            for (int b = lo[k]; b < hi[k] && 2 * b + 1 < fft.length; b++) {
+                                float re = fft[2 * b], im = fft[2 * b + 1];
+                                sum += (float) Math.sqrt(re * re + im * im); c++;
+                            }
+                            e[k] = c > 0 ? sum / c : 0;
+                        }
+                        scene.onAudio(e);
+                    }
+                }, Visualizer.getMaxCaptureRate(), false, true);
+                v.setEnabled(true);
+                viz = v;
+            } catch (Throwable t) {
+                viz = null;   // cihaz izin vermezse sessizce klasik parçalara dön
+                handler.post(() -> scene.setAudioMode(false));
+            }
+        }
+
+        private void stopViz() {
+            if (viz == null) return;
+            try { viz.setEnabled(false); viz.release(); } catch (Throwable ignored) { }
+            viz = null;
         }
 
         @Override
@@ -53,6 +114,7 @@ public class HarmonikWallpaper extends WallpaperService {
         public void onDestroy() {
             super.onDestroy();
             MainActivity.prefs(HarmonikWallpaper.this).unregisterOnSharedPreferenceChangeListener(this);
+            stopViz();
             handler.removeCallbacksAndMessages(null);
             thread.quitSafely();
         }
@@ -61,7 +123,10 @@ public class HarmonikWallpaper extends WallpaperService {
         public void onVisibilityChanged(boolean v) {
             visible = v;
             handler.removeCallbacks(tick);
-            if (v) { last = SystemClock.uptimeMillis(); handler.post(tick); }
+            if (v) {
+                if (wantAudio && hasMic()) startViz();
+                last = SystemClock.uptimeMillis(); handler.post(tick);
+            } else stopViz();   // görünmezken dinleme de durur
         }
 
         @Override

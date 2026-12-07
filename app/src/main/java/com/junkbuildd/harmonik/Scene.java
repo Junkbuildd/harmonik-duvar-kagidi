@@ -53,6 +53,34 @@ public final class Scene {
 
     private float clk = 0f, spin = 0f;
 
+    // --- ayarlar (uygulamadaki Ayarlar bölümünden)
+    public static final class Settings {
+        public String color = "note";     // note | ring | gold
+        public boolean trail = true, ripple = true, refl = true;
+        public float sens = 1.35f;        // müzik hassasiyeti: düşük 1.6, orta 1.35, yüksek 1.15
+        public float bright = 1f;         // parlaklık çarpanı
+        public float spinSpeed = 0.25f;   // diskin dönüş hızı
+        public float pos = 0.56f;         // diskin ekrandaki dikey yeri
+    }
+    private Settings cfg = new Settings();
+    private final float[] ringHue = new float[N];
+    public void setSettings(Settings s) { cfg = s; }
+
+    private float pickHue(float musical, int ball) {
+        if ("ring".equals(cfg.color)) return ringHue[ball];
+        if ("gold".equals(cfg.color)) return 0.11f;
+        return musical;
+    }
+
+    // --- telefonda çalan müziğe tepki (Visualizer FFT): frekans bantları → halkalar
+    private boolean audioMode = false;
+    private static final int K = 20;
+    private final int[][] audioBand = new int[K][];
+    private final float[] bandHue = new float[K], bandAvg = new float[K], bandLast = new float[K];
+    private final int[] bandCount = new int[K];
+    private volatile float[] pendingBands = null;
+    private float audioLevel = 0f;
+
     // --- kamera
     private int W = 1080, Ht = 2400;
     private float xOffset = 0.5f;
@@ -75,12 +103,26 @@ public final class Scene {
             bz[i] = (float) Math.sin(a) * r;
             ang[i] = (float) ((a % (Math.PI * 2)) / (Math.PI * 2));
             hue[i] = (0.95f - 0.47f * u + 1f) % 1f;
+            ringHue[i] = hue[i];
             br[i] = 1f;
             order[i] = i;
         }
         for (int i = 0; i < glows.length; i++) glows[i] = new Glow();
         for (int i = 0; i < ripples.length; i++) ripples[i] = new Ripple();
         Arrays.fill(tBorn, -99f);
+        // ses bantları: kalın sesler dış halkalarda, ince sesler merkezde
+        for (int k = 0; k < K; k++) {
+            int i0 = (int) ((float) (K - 1 - k) / K * N), i1 = (int) ((float) (K - k) / K * N);
+            List<Integer> L = new ArrayList<>();
+            for (int i = i0; i < i1; i++) L.add(i);
+            L.sort((a, b) -> Float.compare(ang[a], ang[b]));
+            audioBand[k] = new int[L.size()];
+            for (int q = 0; q < L.size(); q++) audioBand[k][q] = L.get(q);
+            double f = bandCenter(k);
+            int midi = (int) Math.round(69 + 12 * Math.log(f / 440.0) / Math.log(2));
+            bandHue[k] = noteHue(midi);
+            bandLast[k] = -9f;
+        }
         add.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
         line.setStyle(Paint.Style.STROKE);
         line.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
@@ -97,6 +139,59 @@ public final class Scene {
     }
 
     public void setSize(int w, int h) { W = w; Ht = h; }
+
+    public void setAudioMode(boolean on) {
+        if (audioMode == on) return;
+        audioMode = on;
+        arcs.clear();
+        Arrays.fill(bandAvg, 0f);
+        if (!on) startSong();
+    }
+
+    /** Bant sınırları: 55 Hz – 7 kHz arası logaritmik. */
+    public static double bandEdge(int k) { return 55.0 * Math.pow(7000.0 / 55.0, (double) k / K); }
+    private static double bandCenter(int k) { return Math.sqrt(bandEdge(k) * bandEdge(k + 1)); }
+    public static int bandCount() { return K; }
+
+    /** Visualizer iş parçacığından gelir: her bandın o anki enerjisi. */
+    public void onAudio(float[] energies) { pendingBands = energies; }
+
+    private void processAudio() {
+        float[] e = pendingBands;
+        if (e == null) return;
+        pendingBands = null;
+        float total = 0;
+        for (float v : e) total += v;
+        audioLevel = audioLevel * 0.9f + total / K * 0.1f;
+        if (total < 1e-4f) return;   // sessizlik: toplar karanlıkta dinlenir
+        int fired = 0;
+        for (int k = 0; k < K && fired < 6; k++) {
+            float v = e[k], avg = bandAvg[k];
+            bandAvg[k] = avg * 0.9f + v * 0.1f;
+            float since = clk - bandLast[k];
+            boolean onset = v > avg * cfg.sens && v > audioLevel * 0.35f && since > 0.14f;
+            boolean sustain = v > avg * 0.95f && v > audioLevel * 0.8f && since > 0.55f;   // uzun süren seslerde de hareket olsun
+            if (!onset && !sustain) continue;
+            float strength = Math.min(1f, onset ? (v / Math.max(1e-6f, avg) - 1f) * 0.9f + 0.3f : 0.3f);
+            fireBand(k, strength);
+            bandLast[k] = clk;
+            fired++;
+        }
+    }
+
+    private void fireBand(int k, float strength) {
+        int[] L = audioBand[k];
+        if (L.length == 0) return;
+        Arc a = new Arc();
+        a.balls = new int[]{L[bandCount[k]++ % L.length]};   // bandın halkasında sırayla bir top
+        a.rd = 0.4f + 0.5f * strength;
+        a.amp = (0.22f + 0.45f * strength) * 0.9f;
+        a.t0 = clk;
+        a.hue = pickHue(bandHue[k], a.balls[0]);
+        a.br = 0.5f + 0.65f * strength;
+        arcs.add(a);
+        while (arcs.size() > 160) arcs.remove(0);
+    }
 
     public void setOffset(float x) { xOffset = x; }
 
@@ -136,7 +231,7 @@ public final class Scene {
     }
 
     private void playEvent(Songs.Event e, boolean last) {
-        if (pos == 0) spawnRipple(0, 0, 0.58f, 0.9f, 2.6f, 1.35f, 0.35f);   // açılış dalgası
+        if (pos == 0 && cfg.ripple) spawnRipple(0, 0, 0.58f, 0.9f, 2.6f, 1.35f, 0.35f);   // açılış dalgası
         for (int k = 0; k < e.midi.length; k++) {
             int m = e.midi[k];
             int[] L = bandOf.get(m);
@@ -149,7 +244,7 @@ public final class Scene {
             a.rd = last ? 2.8f : Math.min(2.2f, Math.max(0.38f, 0.32f + dur * 0.55f));
             a.amp = (last ? 0.75f : 0.22f + v * 0.45f) * (0.75f + 0.45f * Math.min(1f, dur / 1.4f));
             a.t0 = clk;
-            a.hue = noteHue(m);
+            a.hue = pickHue(noteHue(m), a.balls[0]);
             a.br = 0.5f + 0.65f * v;
             arcs.add(a);
         }
@@ -170,8 +265,9 @@ public final class Scene {
     // ---------------------------------------------------------------- güncelleme
     public void update(float dt) {
         clk += dt;
-        spin += dt * 0.25f;
-        Songs.Song s = cur();
+        spin += dt * cfg.spinSpeed;
+        Songs.Song s = audioMode ? null : cur();
+        if (audioMode) processAudio();
         if (s != null && s.events.length > 0) {
             if (pos >= s.events.length) {
                 gapLeft -= dt;
@@ -199,7 +295,7 @@ public final class Scene {
                     for (int b : a.balls) {
                         float sg = Math.min(1f, a.amp * H / 0.6f);
                         spawnGlow(bx[b], bz[b], a.hue, sg * Math.min(1.2f, a.br));
-                        spawnRipple(bx[b], bz[b], a.hue, 0.55f * sg * a.br, 1.1f, 0.32f + 0.3f * sg, 0.9f);
+                        if (cfg.ripple) spawnRipple(bx[b], bz[b], a.hue, 0.55f * sg * a.br, 1.1f, 0.32f + 0.3f * sg, 0.9f);
                     }
                 }
                 if (x > a.rd + 0.3f) arcs.remove(i);
@@ -242,7 +338,7 @@ public final class Scene {
 
         for (int i = 0; i < N; i++) {
             if (y[i] > 0.01f) amt[i] = 1f; else amt[i] = Math.max(0f, amt[i] - dt * 1.4f);
-            if (y[i] > 0.015f) {   // ışık izi
+            if (cfg.trail && y[i] > 0.015f) {   // ışık izi
                 int q = tNext; tNext = (tNext + 1) % TN;
                 tx[q] = bx[i]; ty[q] = y[i] + 0.02f; tz[q] = bz[i]; tBorn[q] = clk;
                 hsl(hue[i], 0.9f, 0.5f, rgb);
@@ -268,7 +364,7 @@ public final class Scene {
         cU[0] = cR[1] * cF[2] - cR[2] * cF[1]; cU[1] = cR[2] * cF[0] - cR[0] * cF[2]; cU[2] = cR[0] * cF[1] - cR[1] * cF[0];
         focal = W * 0.92f * camD / (2.5f * R);
         cx = W * 0.5f + (0.5f - xOffset) * W * 0.12f;   // ana ekranda sayfa kaydırınca hafif paralaks
-        cy = Ht * 0.56f;
+        cy = Ht * cfg.pos;
     }
 
     /** Dünya noktası (disk dönüşü uygulanmış) → ekran. out: x, y, derinlik. */
@@ -299,7 +395,7 @@ public final class Scene {
             if (!project(g.x, 0.006f, g.z, p)) continue;
             float f = 1 - age, r = rad * (3 + 5 * age) * (0.6f + 0.4f * Math.min(1f, g.s)) * focal / p[2] * 0.6f;
             hsl(g.hue, 0.9f, 0.55f, rgb);
-            int col = Color.argb(c255(0.75f * Math.min(1f, g.s) * f * f), c255(rgb[0]), c255(rgb[1]), c255(rgb[2]));
+            int col = Color.argb(c255(0.75f * cfg.bright * Math.min(1f, g.s) * f * f), c255(rgb[0]), c255(rgb[1]), c255(rgb[2]));
             cv.save();
             cv.translate(p[0], p[1]);
             cv.scale(1f, 0.45f);
@@ -329,7 +425,7 @@ public final class Scene {
         }
 
         // yerde yansıma: havadaki ışıklı toplar soluk ve ters
-        for (int i = 0; i < N; i++) {
+        for (int i = 0; i < N && cfg.refl; i++) {
             if (amt[i] < 0.02f || y[i] < 0.01f) continue;
             if (!project(bx[i], -(y[i] + 0.02f), bz[i], p)) continue;
             hsl(hue[i], 0.9f, 0.5f, rgb);
@@ -355,7 +451,7 @@ public final class Scene {
             if (!project(tx[q], ty[q], tz[q], p)) continue;
             float f = (1 - a) * (1 - a);
             int c = tCol[q];
-            add.setColor(Color.argb(c255(f), Color.red(c), Color.green(c), Color.blue(c)));
+            add.setColor(Color.argb(c255(f * cfg.bright), Color.red(c), Color.green(c), Color.blue(c)));
             cv.drawCircle(p[0], p[1], stroke * (0.6f + 0.4f * f), add);
         }
 
@@ -364,8 +460,8 @@ public final class Scene {
             if (sz[i] < 0) continue;
             float rr = rad * focal / sz[i];
             hsl(hue[i], 0.9f, 0.5f, rgb);
-            float m = Math.min(1.25f, br[i]);
-            float r = clamp(rgb[0] * amt[i] * m + lr[i]), g = clamp(rgb[1] * amt[i] * m + lg[i]), b = clamp(rgb[2] * amt[i] * m + lb[i]);
+            float m = Math.min(1.25f, br[i]) * cfg.bright;
+            float r = clamp(rgb[0] * amt[i] * m + lr[i] * cfg.bright), g = clamp(rgb[1] * amt[i] * m + lg[i] * cfg.bright), b = clamp(rgb[2] * amt[i] * m + lb[i] * cfg.bright);
             fill.setShader(null);
             fill.setColor(Color.rgb(c255(r), c255(g), c255(b)));
             cv.drawCircle(sx[i], sy[i], rr, fill);
