@@ -83,6 +83,11 @@ public final class Scene {
     private final int[] ballBand = new int[N];
     private final float[] specT = new float[K], specS = new float[K], peak = new float[K];
     private float gPeak = 1e-3f, flash = 0f;
+    // spektrum akışı: merkez = şimdi, dışa doğru = geçmiş; açı = frekans (aynalı)
+    private static final int HIST = 48;
+    private final float[][] hist = new float[HIST][K];
+    private int histHead = 0;
+    private final float[] ballR = new float[N];
     private float audioLevel = 0f;
 
     // --- kamera
@@ -108,6 +113,7 @@ public final class Scene {
             ang[i] = (float) ((a % (Math.PI * 2)) / (Math.PI * 2));
             hue[i] = (0.95f - 0.47f * u + 1f) % 1f;
             ringHue[i] = hue[i];
+            ballR[i] = u;
             br[i] = 1f;
             order[i] = i;
         }
@@ -150,6 +156,29 @@ public final class Scene {
         arcs.clear();
         Arrays.fill(bandAvg, 0f);
         if (!on) startSong();
+    }
+
+    /**
+     * FFT kutularını K banda böler: her bandın en az bir kendine ait kutusu olur
+     * (bas tarafında bantlar aynı kutuyu paylaşıp aynı hareketi yapmasın), üstü logaritmik.
+     */
+    public static void bandBins(int n, float rate, int[] lo, int[] hi, float[] center) {
+        int maxBin = Math.max(K + 1, Math.min(n / 2 - 1, Math.round(9000f * n / rate)));
+        int prev = 1;
+        for (int k = 0; k < K; k++) {
+            int end = (int) Math.round(Math.pow(maxBin, (double) (k + 1) / K));
+            end = Math.max(prev + 1, Math.min(end, maxBin - (K - 1 - k)));
+            lo[k] = prev; hi[k] = end;
+            center[k] = (float) (((prev + end - 1) * 0.5 + 0.5) * rate / n);
+            prev = end;
+        }
+    }
+
+    public void setBandFreqs(float[] center) {
+        for (int k = 0; k < K; k++) {
+            int midi = (int) Math.round(69 + 12 * Math.log(Math.max(30f, center[k]) / 440.0) / Math.log(2));
+            bandHue[k] = noteHue(midi);
+        }
     }
 
     /** Bant sınırları: 55 Hz – 7 kHz arası logaritmik. */
@@ -197,11 +226,13 @@ public final class Scene {
         float mx = 0;
         for (float v : e) mx = Math.max(mx, v);
         gPeak = Math.max(gPeak * 0.996f, mx);
+        // Winamp gibi desibel ölçeği: bantlar birbirine göre gerçek güçlerini korur
         for (int k = 0; k < K; k++) {
-            peak[k] = Math.max(peak[k] * 0.993f, e[k]);
-            float n = e[k] / Math.max(1e-3f, peak[k] * 0.55f + gPeak * 0.45f);
-            specT[k] = (float) Math.pow(Math.min(1.15f, n), 1.6);
+            float db = 20f * (float) Math.log10(Math.max(1e-4f, e[k] / gPeak));
+            specT[k] = Math.max(0f, Math.min(1f, (db + 30f) / 30f));
         }
+        histHead = (histHead + 1) % HIST;
+        System.arraycopy(specT, 0, hist[histHead], 0, K);
         float thr = cfg.sens * 1.3f;
         float[] z = new float[K];
         float bass = 0, high = 0;
@@ -394,12 +425,27 @@ public final class Scene {
             }
             flash *= (float) Math.exp(-dt * 6);
             for (int i = 0; i < N; i++) {
-                int k = ballBand[i];
-                float lvl = specS[k];
-                if (lvl < 0.02f) continue;
-                float wave = 0.72f + 0.28f * (float) Math.sin(ang[i] * Math.PI * 6 + clk * 1.6f + k * 0.55f);
-                float h = H * 0.62f * lvl * wave;
-                if (h > y[i]) { y[i] = h; hue[i] = pickHue(bandHue[k], i); br[i] = 0.45f + 0.7f * lvl + flash * 0.5f; }
+                // açı → frekans (iki yarı aynalı: bas üstte ve altta buluşur), yarıçap → zaman (dışa doğru geçmiş)
+                float a = ang[i], f = (a < 0.5f ? a * 2f : (1f - a) * 2f) * (K - 1);
+                int k0 = (int) f, k1 = Math.min(K - 1, k0 + 1);
+                float fk = f - k0;
+                float age = ballR[i] * (HIST - 2);   // ~2,4 sn geçmiş
+                int r0 = (int) age;
+                float fr = age - r0;
+                float lvl;
+                if (r0 == 0) {
+                    float live = specS[k0] * (1 - fk) + specS[k1] * fk;
+                    float[] h1 = hist[(histHead - 1 + HIST) % HIST];
+                    lvl = live * (1 - fr) + (h1[k0] * (1 - fk) + h1[k1] * fk) * fr;
+                } else {
+                    float[] ha = hist[(histHead - r0 + HIST) % HIST], hb = hist[(histHead - r0 - 1 + 2 * HIST) % HIST];
+                    lvl = (ha[k0] * (1 - fk) + ha[k1] * fk) * (1 - fr) + (hb[k0] * (1 - fk) + hb[k1] * fk) * fr;
+                }
+                lvl *= 1f - 0.35f * ballR[i];   // dışarı doğru hafifçe söner
+                if (lvl < 0.03f) continue;
+                float h = H * 0.62f * lvl * lvl;
+                int kk = fk < 0.5f ? k0 : k1;
+                if (h > y[i]) { y[i] = h; hue[i] = pickHue(bandHue[kk], i); br[i] = 0.45f + 0.7f * lvl + flash * 0.5f; }
             }
         }
 

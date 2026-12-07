@@ -72,10 +72,9 @@ public class HarmonikWallpaper extends WallpaperService {
                 final float rate = v.getSamplingRate() / 1000f;   // mHz → Hz
                 final int kb = Scene.bandCount();
                 final int[] lo = new int[kb], hi = new int[kb];
-                for (int k = 0; k < kb; k++) {
-                    lo[k] = Math.max(1, (int) Math.floor(Scene.bandEdge(k) * n / rate));
-                    hi[k] = Math.max(lo[k] + 1, Math.min(n / 2, (int) Math.ceil(Scene.bandEdge(k + 1) * n / rate)));
-                }
+                final float[] center = new float[kb];
+                Scene.bandBins(n, rate, lo, hi, center);
+                handler.post(() -> scene.setBandFreqs(center));
                 v.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
                     @Override public void onWaveFormDataCapture(Visualizer vis, byte[] w, int sr) { }
                     @Override public void onFftDataCapture(Visualizer vis, byte[] fft, int sr) {
