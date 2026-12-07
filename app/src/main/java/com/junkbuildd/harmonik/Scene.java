@@ -79,6 +79,10 @@ public final class Scene {
     private final int[][] audioBand = new int[K][];
     private final float[] bandHue = new float[K], bandAvg = new float[K], bandLast = new float[K];
     private final int[] bandCount = new int[K];
+    // spektrum: her halkanın yüksekliği kendi frekans bandının o anki gücünü izler (müzik değişince desen değişir)
+    private final int[] ballBand = new int[N];
+    private final float[] specT = new float[K], specS = new float[K], peak = new float[K];
+    private float gPeak = 1e-3f, flash = 0f;
     private float audioLevel = 0f;
 
     // --- kamera
@@ -117,7 +121,7 @@ public final class Scene {
             for (int i = i0; i < i1; i++) L.add(i);
             L.sort((a, b) -> Float.compare(ang[a], ang[b]));
             audioBand[k] = new int[L.size()];
-            for (int q = 0; q < L.size(); q++) audioBand[k][q] = L.get(q);
+            for (int q = 0; q < L.size(); q++) { audioBand[k][q] = L.get(q); ballBand[L.get(q)] = k; }
             double f = bandCenter(k);
             int midi = (int) Math.round(69 + 12 * Math.log(f / 440.0) / Math.log(2));
             bandHue[k] = noteHue(midi);
@@ -188,7 +192,16 @@ public final class Scene {
         float total = 0;
         for (float v : e) total += v;
         audioLevel = audioLevel * 0.92f + total / K * 0.08f;
-        if (total < 1e-4f) { Arrays.fill(prevE, 0f); return; }   // sessizlik: toplar karanlıkta dinlenir
+        if (total < 1e-4f) { Arrays.fill(prevE, 0f); Arrays.fill(specT, 0f); return; }   // sessizlik: toplar karanlıkta dinlenir
+        // otomatik kazanç: her bant kendi son tepesine ve genel tepeye göre ölçeklenir (sessiz şarkılar da oynar)
+        float mx = 0;
+        for (float v : e) mx = Math.max(mx, v);
+        gPeak = Math.max(gPeak * 0.996f, mx);
+        for (int k = 0; k < K; k++) {
+            peak[k] = Math.max(peak[k] * 0.993f, e[k]);
+            float n = e[k] / Math.max(1e-3f, peak[k] * 0.55f + gPeak * 0.45f);
+            specT[k] = (float) Math.pow(Math.min(1.15f, n), 1.6);
+        }
         float thr = cfg.sens * 1.3f;
         float[] z = new float[K];
         float bass = 0, high = 0;
@@ -212,17 +225,6 @@ public final class Scene {
         hiMean = hiMean * 0.95f + high * 0.05f;
         hiVar = hiVar * 0.95f + (high - hiMean) * (high - hiMean) * 0.05f;
         if (zh > thr + 0.3f && clk - lastHi > 0.16f) { fireHigh(Math.min(1f, 0.3f + (zh - thr) / (thr * 2f))); lastHi = clk; }
-        // melodi: en belirgin en çok 2 bant kendi halkasında bir top yakar
-        for (int n = 0; n < 2; n++) {
-            int best = -1; float bz = thr + 0.5f;
-            for (int k = 5; k < 13; k++) {
-                if (z[k] > bz && clk - bandLast[k] > 0.18f && e[k] > audioLevel * 0.3f) { bz = z[k]; best = k; }
-            }
-            if (best < 0) break;
-            fireBand(best, Math.min(1f, 0.3f + (bz - thr) / 4f));
-            bandLast[best] = clk;
-            z[best] = 0;
-        }
     }
 
     private void fireBeat(float s) {
@@ -246,6 +248,7 @@ public final class Scene {
         a.br = 0.6f + 0.6f * s;
         arcs.add(a);
         if (cfg.ripple) spawnRipple(0, 0, a.hue, 0.45f * s, 0.8f, 1.25f, 0.6f);
+        flash = Math.max(flash, 0.35f + 0.5f * s);   // vuruşta bütün disk bir an aydınlanır
         while (arcs.size() > 160) arcs.remove(0);
     }
 
@@ -381,6 +384,25 @@ public final class Scene {
             }
         }
 
+        // spektrum yüksekliği: hızlı yükselir, yavaş iner; halka boyunca hafif dönen dalga
+        float[] arcY = null;
+        if (audioMode) {
+            arcY = y.clone();
+            for (int k = 0; k < K; k++) {
+                float tg = specT[k], up = tg > specS[k] ? 22f : 4.5f;
+                specS[k] += (tg - specS[k]) * Math.min(1f, dt * up);
+            }
+            flash *= (float) Math.exp(-dt * 6);
+            for (int i = 0; i < N; i++) {
+                int k = ballBand[i];
+                float lvl = specS[k];
+                if (lvl < 0.02f) continue;
+                float wave = 0.72f + 0.28f * (float) Math.sin(ang[i] * Math.PI * 6 + clk * 1.6f + k * 0.55f);
+                float h = H * 0.62f * lvl * wave;
+                if (h > y[i]) { y[i] = h; hue[i] = pickHue(bandHue[k], i); br[i] = 0.45f + 0.7f * lvl + flash * 0.5f; }
+            }
+        }
+
         // ışık: düşen topun parlaması ve dalga halkası komşu topları aydınlatır
         Arrays.fill(lr, 0f); Arrays.fill(lg, 0f); Arrays.fill(lb, 0f);
         float[] rgb = new float[3];
@@ -412,7 +434,8 @@ public final class Scene {
 
         for (int i = 0; i < N; i++) {
             if (y[i] > 0.01f) amt[i] = 1f; else amt[i] = Math.max(0f, amt[i] - dt * 1.4f);
-            if (cfg.trail && y[i] > 0.015f) {   // ışık izi
+            if (audioMode && (arcY == null || arcY[i] < 0.01f)) amt[i] = Math.min(1f, y[i] / (H * 0.35f));   // spektrumda parlaklık yükseklikle gelir
+            if (cfg.trail && (arcY == null ? y[i] : arcY[i]) > 0.015f) {   // ışık izi (yalnızca vuruşla zıplayanlarda)
                 int q = tNext; tNext = (tNext + 1) % TN;
                 tx[q] = bx[i]; ty[q] = y[i] + 0.02f; tz[q] = bz[i]; tBorn[q] = clk;
                 hsl(hue[i], 0.9f, 0.5f, rgb);
